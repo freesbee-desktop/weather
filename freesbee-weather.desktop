@@ -1,10 +1,14 @@
 [Desktop Entry]
 Type=Application
 Name=Weather
+Name[pt_BR]=Clima
 GenericName=Weather Forecast
+GenericName[pt_BR]=Previsão do Tempo
 Comment=Weather forecasts for Freesbee
+Comment[pt_BR]=Previsão do tempo para o Freesbee
 Exec=freesbee-weather
 Icon=freesbee-weather
 Terminal=false
 Categories=Utility;Network;
 Keywords=weather;forecast;temperature;climate;rain;wind;
+Keywords[pt_BR]=clima;tempo;previsão;temperatura;chuva;vento;

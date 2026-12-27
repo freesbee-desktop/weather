@@ -38,6 +38,26 @@ QNetworkRequest makeHardenedRequest(const QUrl &url, const QString &version)
     return req;
 }
 
+// Stops a reply as soon as it announces or sends more than limit bytes:
+// checking the size only once it finished would let Qt buffer all of it
+// first. An oversized reply ends with OperationCanceledError and the
+// "oversized" property set.
+void limitReplySize(QNetworkReply *reply, qint64 limit)
+{
+    QObject::connect(reply, &QNetworkReply::downloadProgress, reply,
+                     [reply, limit](qint64 received, qint64 total) {
+        if ((received > limit || total > limit) && !reply->property("oversized").toBool()) {
+            reply->setProperty("oversized", true);
+            reply->abort();
+        }
+    });
+}
+
+bool isOversized(const QNetworkReply *reply)
+{
+    return reply->property("oversized").toBool();
+}
+
 QString cityLocationLine(const City &c)
 {
     if (!c.region.isEmpty() && !c.country.isEmpty() && c.region != c.name)
@@ -214,12 +234,15 @@ void Controller::runGeocodingSearch()
     emit searchingChanged();
 
     m_searchReply = m_network.get(req);
+    limitReplySize(m_searchReply, kMaxGeocodingBytes);
     connect(m_searchReply, &QNetworkReply::finished, this, [this, reply = m_searchReply] {
         if (!reply)
             return;
-        const bool aborted = (reply->error() == QNetworkReply::OperationCanceledError);
+        // Cancelled by a newer search, not stopped for its size.
+        const bool aborted = reply->error() == QNetworkReply::OperationCanceledError
+                          && !isOversized(reply);
         const QByteArray payload = reply->read(kMaxGeocodingBytes + 1);
-        const bool withinLimit = payload.size() <= kMaxGeocodingBytes;
+        const bool withinLimit = !isOversized(reply) && payload.size() <= kMaxGeocodingBytes;
         const bool ok = (reply->error() == QNetworkReply::NoError) && withinLimit;
         reply->deleteLater();
 
@@ -347,10 +370,11 @@ void Controller::fetchForecast(const City &city, bool force)
         emit loadingChanged();
 
     QNetworkReply *reply = m_network.get(req);
+    limitReplySize(reply, kMaxForecastBytes);
     const QString cityId = city.id;
     connect(reply, &QNetworkReply::finished, this, [this, reply, cityId] {
         const QByteArray payload = reply->read(kMaxForecastBytes + 1);
-        const bool oversized = payload.size() > kMaxForecastBytes;
+        const bool oversized = isOversized(reply) || payload.size() > kMaxForecastBytes;
         const bool ok = (reply->error() == QNetworkReply::NoError) && !oversized;
         const QString errStr = oversized
             ? tr("Response exceeded size limit.")
@@ -396,18 +420,19 @@ void Controller::rebuildViews()
         const auto it = m_forecasts.constFind(c.id);
         if (it != m_forecasts.constEnd() && it->valid) {
             const CityForecast &f = *it;
+            const QList<DayForecast> days = upcomingDays(f, now);
             card.insert(QStringLiteral("hasData"), true);
             card.insert(QStringLiteral("localTime"), formatLocalTime(f.utcOffsetSeconds, now));
             card.insert(QStringLiteral("condition"), wmoDescription(f.weatherCode));
             card.insert(QStringLiteral("tempText"), formatTemp(f.tempC, m_useFahrenheit));
             card.insert(QStringLiteral("iconKey"), wmoIconKey(f.weatherCode, f.isDay));
             card.insert(QStringLiteral("isWarm"), wmoIsWarm(f.weatherCode, f.isDay));
-            if (!f.daily.isEmpty()) {
+            if (!days.isEmpty()) {
                 card.insert(
                     QStringLiteral("highLowText"),
                     tr("H:%1  L:%2")
-                        .arg(formatTemp(f.daily.first().maxC, m_useFahrenheit),
-                             formatTemp(f.daily.first().minC, m_useFahrenheit)));
+                        .arg(formatTemp(days.first().maxC, m_useFahrenheit),
+                             formatTemp(days.first().minC, m_useFahrenheit)));
             } else {
                 card.insert(QStringLiteral("highLowText"), QString());
             }
@@ -435,6 +460,10 @@ void Controller::rebuildViews()
         const auto it = m_forecasts.constFind(c.id);
         if (it != m_forecasts.constEnd() && it->valid) {
             const CityForecast &f = *it;
+            // Cut at the current hour and day now, not when the forecast came:
+            // one from the cache may be hours old.
+            const QList<HourForecast> hours = upcomingHours(f, now);
+            const QList<DayForecast> days = upcomingDays(f, now);
             detail.insert(QStringLiteral("hasData"), true);
             detail.insert(QStringLiteral("updatedText"), formatUpdatedAgo(f.fetchedAtUtc, now));
             detail.insert(QStringLiteral("condition"), wmoDescription(f.weatherCode));
@@ -452,8 +481,8 @@ void Controller::rebuildViews()
                                    QString::number(static_cast<int>(std::llround(
                                        m_useFahrenheit ? f.windGustsKmh * 0.621371 : f.windGustsKmh)))));
 
-            if (!f.daily.isEmpty()) {
-                const DayForecast &today = f.daily.first();
+            if (!days.isEmpty()) {
+                const DayForecast &today = days.first();
                 detail.insert(QStringLiteral("highText"), formatTemp(today.maxC, m_useFahrenheit));
                 detail.insert(QStringLiteral("lowText"), formatTemp(today.minC, m_useFahrenheit));
                 detail.insert(QStringLiteral("uvValue"), QString::number(static_cast<int>(std::llround(today.uvIndexMax))));
@@ -464,9 +493,9 @@ void Controller::rebuildViews()
 
             // Hourly items
             QVariantList hourlyList;
-            hourlyList.reserve(f.hourly.size());
-            for (int i = 0; i < f.hourly.size(); ++i) {
-                const HourForecast &h = f.hourly.at(i);
+            hourlyList.reserve(hours.size());
+            for (int i = 0; i < hours.size(); ++i) {
+                const HourForecast &h = hours.at(i);
                 hourlyList.append(QVariantMap{
                     {QStringLiteral("timeLabel"), h.timeLabel},
                     {QStringLiteral("tempText"), formatTemp(h.tempC, m_useFahrenheit)},
@@ -481,16 +510,16 @@ void Controller::rebuildViews()
             // Daily items with relative min/max range bars
             double weekMin = 1e9;
             double weekMax = -1e9;
-            for (const DayForecast &d : f.daily) {
+            for (const DayForecast &d : days) {
                 weekMin = std::min(weekMin, d.minC);
                 weekMax = std::max(weekMax, d.maxC);
             }
             const double span = std::max(1.0, weekMax - weekMin);
 
             QVariantList dailyList;
-            dailyList.reserve(f.daily.size());
-            for (int i = 0; i < f.daily.size(); ++i) {
-                const DayForecast &d = f.daily.at(i);
+            dailyList.reserve(days.size());
+            for (int i = 0; i < days.size(); ++i) {
+                const DayForecast &d = days.at(i);
                 dailyList.append(QVariantMap{
                     {QStringLiteral("dayLabel"), d.dayLabel},
                     {QStringLiteral("lowText"), formatTemp(d.minC, m_useFahrenheit)},

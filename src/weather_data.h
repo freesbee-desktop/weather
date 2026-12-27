@@ -21,11 +21,12 @@ struct City {
 };
 
 struct HourForecast {
-    QString timeLabel;  // e.g. "Now", "15:00"
+    QString timeLabel;  // local "15:00"; upcomingHours() makes the first "Now"
     double tempC = 0.0;
     int precipProb = 0; // 0..100
     int weatherCode = 0;
     bool isDay = true;
+    qint64 timeUtc = 0; // start of the hour (0 in caches from before 0.45.1)
 
     QJsonObject toJson() const;
     static HourForecast fromJson(const QJsonObject &obj);
@@ -89,6 +90,13 @@ QString formatTemp(double tempC, bool fahrenheit);
 QString formatWindSpeed(double kmh, bool imperial);
 QString formatUpdatedAgo(qint64 fetchedAtUtc, qint64 nowEpochSec);
 QString formatLocalTime(int utcOffsetSeconds, qint64 nowEpochSec);
+
+// What to show at nowEpochSec. A forecast keeps every hour and day it came
+// with, so one read from the cache hours later still starts at the right
+// place: the hours from the one under way ("Now", then local times), at most
+// count, and the days from the city's today ("Today", then day names).
+QList<HourForecast> upcomingHours(const CityForecast &f, qint64 nowEpochSec, int count = 24);
+QList<DayForecast> upcomingDays(const CityForecast &f, qint64 nowEpochSec);
 
 DemoBundle makeDemoData(qint64 nowEpochSec);
 

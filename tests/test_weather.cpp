@@ -1,6 +1,10 @@
 #include "weather_data.h"
 
+#include <QDate>
+#include <QDateTime>
 #include <QLocale>
+#include <QTime>
+#include <QTimeZone>
 
 #include <cstdlib>
 #include <iostream>
@@ -107,21 +111,51 @@ void testForecastParsing()
     CHECK(f.weatherCode == 2);
     CHECK(f.isDay);
     CHECK(f.hourly.size() == 2); // starts from 14:00, skips 13:00
-    CHECK(f.hourly[0].timeLabel == QStringLiteral("Now"));
-    CHECK(f.hourly[1].timeLabel == QStringLiteral("15:00"));
+    CHECK(f.hourly[0].timeLabel == QStringLiteral("14:00"));
+    // 14:00 in São Paulo (UTC-3) is 17:00 UTC.
+    CHECK(f.hourly[0].timeUtc == QDateTime(QDate(2026, 12, 26), QTime(17, 0), QTimeZone::UTC).toSecsSinceEpoch());
     CHECK(f.hourly[1].precipProb == 25);
     CHECK(f.daily.size() == 2);
-    CHECK(f.daily[0].dayLabel == QStringLiteral("Today"));
     CHECK(f.daily[0].sunrise == QStringLiteral("05:24"));
     CHECK(f.daily[0].sunset == QStringLiteral("18:55"));
-    CHECK(f.daily[1].dayLabel == QStringLiteral("Sun"));
+
+    // Shown at 14:30 local: "Now" and "Today" first.
+    const qint64 at1430 = QDateTime(QDate(2026, 12, 26), QTime(17, 30), QTimeZone::UTC).toSecsSinceEpoch();
+    const auto hours = weather::upcomingHours(f, at1430);
+    CHECK(hours.size() == 2);
+    CHECK(hours[0].timeLabel == QStringLiteral("Now"));
+    CHECK(hours[1].timeLabel == QStringLiteral("15:00"));
+    const auto days = weather::upcomingDays(f, at1430);
+    CHECK(days.size() == 2);
+    CHECK(days[0].dayLabel == QStringLiteral("Today"));
+    CHECK(days[1].dayLabel == QStringLiteral("Sun"));
 
     // Round-trip JSON cache serialization
     const auto restored = weather::CityForecast::fromJson(f.toJson());
     CHECK(restored.valid);
     CHECK(restored.hourly.size() == 2);
+    CHECK(restored.hourly[1].timeUtc == f.hourly[1].timeUtc);
     CHECK(restored.daily.size() == 2);
     CHECK(restored.daily[0].sunrise == QStringLiteral("05:24"));
+
+    // The cached forecast read at 15:10 local starts at 15:00, now "Now";
+    // read the next day, it starts at that day, now "Today".
+    const auto later = weather::upcomingHours(restored, at1430 + 40 * 60);
+    CHECK(later.size() == 1);
+    CHECK(later[0].timeLabel == QStringLiteral("Now"));
+    CHECK(later[0].precipProb == 25);
+    const auto nextDay = weather::upcomingDays(restored, at1430 + 24 * 3600);
+    CHECK(nextDay.size() == 1);
+    CHECK(nextDay[0].dateIso == QStringLiteral("2026-12-27"));
+    CHECK(nextDay[0].dayLabel == QStringLiteral("Today"));
+
+    // A cache from before hour times: shown as saved, first hour as "Now".
+    weather::CityForecast old = restored;
+    for (auto &h : old.hourly)
+        h.timeUtc = 0;
+    const auto oldHours = weather::upcomingHours(old, at1430 + 5 * 3600);
+    CHECK(oldHours.size() == 2);
+    CHECK(oldHours[0].timeLabel == QStringLiteral("Now"));
 }
 
 void testFormattingAndWmo()
@@ -152,6 +186,25 @@ void testDemoData()
     CHECK(demo.forecasts.size() == 4);
     CHECK(demo.forecasts[0].valid);
     CHECK(demo.forecasts[0].daily.size() == 7);
+
+    // Each city's hours start at its own current hour and agree with day and
+    // night: 1798300000 is 2026-12-26 15:46 UTC, 12:46 in São Paulo, 15:46 in
+    // Lisbon (before its 17:21 sunset, night from 18:00), 00:46 on the 27th
+    // in Tokyo.
+    const auto sp = weather::upcomingHours(demo.forecasts[0], 1798300000);
+    CHECK(sp.size() == 12);
+    CHECK(sp[0].timeLabel == QStringLiteral("Now"));
+    CHECK(sp[1].timeLabel == QStringLiteral("13:00"));
+    CHECK(sp[0].isDay);
+    CHECK(demo.forecasts[0].tempC == sp[0].tempC);
+    CHECK(demo.forecasts[1].isDay);
+    CHECK(demo.forecasts[1].hourly[1].timeLabel == QStringLiteral("16:00"));
+    CHECK(!demo.forecasts[1].hourly[3].isDay); // 18:00
+    const auto tokyoDays = weather::upcomingDays(demo.forecasts[2], 1798300000);
+    CHECK(tokyoDays.size() == 7);
+    CHECK(tokyoDays[0].dateIso == QStringLiteral("2026-12-27"));
+    CHECK(demo.forecasts[2].hourly[0].timeLabel == QStringLiteral("00:00"));
+    CHECK(!demo.forecasts[2].isDay);
 }
 
 } // namespace

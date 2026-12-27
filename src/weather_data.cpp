@@ -74,6 +74,7 @@ QJsonObject HourForecast::toJson() const
         {QStringLiteral("precipProb"), precipProb},
         {QStringLiteral("weatherCode"), weatherCode},
         {QStringLiteral("isDay"), isDay},
+        {QStringLiteral("timeUtc"), timeUtc},
     };
 }
 
@@ -85,6 +86,7 @@ HourForecast HourForecast::fromJson(const QJsonObject &obj)
     h.precipProb = obj.value(QStringLiteral("precipProb")).toInt();
     h.weatherCode = obj.value(QStringLiteral("weatherCode")).toInt();
     h.isDay = obj.value(QStringLiteral("isDay")).toBool(true);
+    h.timeUtc = obj.value(QStringLiteral("timeUtc")).toInteger();
     return h;
 }
 
@@ -240,7 +242,13 @@ CityForecast parseForecastJson(const QByteArray &json, qint64 nowEpochSec)
     f.weatherCode = cur.value(QStringLiteral("weather_code")).toInt();
     f.isDay = cur.value(QStringLiteral("is_day")).toInt(1) != 0;
 
-    // Hourly forecast: slice 24 hours starting from the current local hour.
+    // The city's time zone, to turn the local times Open-Meteo sends into UTC.
+    QTimeZone zone(root.value(QStringLiteral("timezone")).toString().toUtf8());
+    if (!zone.isValid())
+        zone = QTimeZone::fromSecondsAheadOfUtc(f.utcOffsetSeconds);
+
+    // Hourly forecast: from the current local hour, two days of it, so a
+    // cached forecast still has 24 hours ahead for a while (upcomingHours).
     const QJsonObject hourly = root.value(QStringLiteral("hourly")).toObject();
     const QJsonArray hTimes = hourly.value(QStringLiteral("time")).toArray();
     const QJsonArray hTemps = hourly.value(QStringLiteral("temperature_2m")).toArray();
@@ -265,13 +273,16 @@ CityForecast parseForecastJson(const QByteArray &json, qint64 nowEpochSec)
     if (startIdx < hDew.size())
         f.dewPointC = hDew.at(startIdx).toDouble();
 
-    const qsizetype hourCount = std::min<qsizetype>(24, hTimes.size() - startIdx);
+    const qsizetype hourCount = std::min<qsizetype>(48, hTimes.size() - startIdx);
     f.hourly.reserve(hourCount);
     for (qsizetype i = 0; i < hourCount; ++i) {
         const qsizetype idx = startIdx + i;
         HourForecast h;
-        h.timeLabel = (i == 0) ? QCoreApplication::translate("WeatherData", "Now")
-                               : extractHHMM(hTimes.at(idx).toString());
+        const QString time = hTimes.at(idx).toString();
+        h.timeLabel = extractHHMM(time);
+        const QDateTime local = QDateTime::fromString(time, Qt::ISODate);
+        if (local.isValid())
+            h.timeUtc = QDateTime(local.date(), local.time(), zone).toSecsSinceEpoch();
         h.tempC = (idx < hTemps.size()) ? hTemps.at(idx).toDouble() : f.tempC;
         h.precipProb = (idx < hPops.size()) ? qRound(hPops.at(idx).toDouble()) : 0;
         h.weatherCode = (idx < hCodes.size()) ? hCodes.at(idx).toInt() : f.weatherCode;
@@ -441,7 +452,95 @@ QString formatLocalTime(int utcOffsetSeconds, qint64 nowEpochSec)
     return dt.toString(QStringLiteral("HH:mm"));
 }
 
+QList<HourForecast> upcomingHours(const CityForecast &f, qint64 nowEpochSec, int count)
+{
+    QList<HourForecast> out;
+    const bool timed = std::any_of(f.hourly.cbegin(), f.hourly.cend(),
+                                   [](const HourForecast &h) { return h.timeUtc > 0; });
+    for (const HourForecast &h : f.hourly) {
+        if (out.size() >= count)
+            break;
+        // An old cache has no times: show it as it was saved.
+        if (timed && h.timeUtc + 3600 <= nowEpochSec)
+            continue;
+        out.append(h);
+    }
+    if (!out.isEmpty() && (!timed || out.first().timeUtc <= nowEpochSec))
+        out.first().timeLabel = QCoreApplication::translate("WeatherData", "Now");
+    return out;
+}
+
+QList<DayForecast> upcomingDays(const CityForecast &f, qint64 nowEpochSec)
+{
+    const QDate today = QDateTime::fromSecsSinceEpoch(
+        nowEpochSec, QTimeZone::fromSecondsAheadOfUtc(f.utcOffsetSeconds)).date();
+    QList<DayForecast> out;
+    for (const DayForecast &d : f.daily) {
+        const QDate date = QDate::fromString(d.dateIso, Qt::ISODate);
+        if (!date.isValid() || date < today)
+            continue;
+        DayForecast day = d;
+        day.dayLabel = shortDayName(date, static_cast<int>(out.size()));
+        out.append(std::move(day));
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------- Demo Fixture
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+struct DemoHour {
+    int precipProb;
+    int weatherCode;
+};
+
+// A demo forecast's hours and days from the city's clock: days from its
+// today, hours from the one under way, temperatures following the day's low
+// (at 05:00) and high (at 15:00), and night icons between sunset and sunrise.
+// The current conditions are the first hour's.
+void fillDemo(CityForecast &f, qint64 now, const QList<DemoHour> &hours)
+{
+    const QTimeZone zone = QTimeZone::fromSecondsAheadOfUtc(f.utcOffsetSeconds);
+    const QDate today = QDateTime::fromSecsSinceEpoch(now, zone).date();
+    for (int i = 0; i < f.daily.size(); ++i) {
+        const QDate date = today.addDays(i);
+        f.daily[i].dateIso = date.toString(Qt::ISODate);
+        f.daily[i].dayLabel = shortDayName(date, i);
+    }
+
+    const double feelsLikeDelta = f.feelsLikeC - f.tempC;
+    const qint64 hourStart = now - now % 3600; // the demo's offsets are whole hours
+    f.hourly.clear();
+    for (int i = 0; i < hours.size(); ++i) {
+        HourForecast h;
+        h.timeUtc = hourStart + i * 3600;
+        const QDateTime local = QDateTime::fromSecsSinceEpoch(h.timeUtc, zone);
+        h.timeLabel = local.toString(QStringLiteral("HH:mm"));
+        const qsizetype dayIndex = std::clamp<qsizetype>(today.daysTo(local.date()), 0, f.daily.size() - 1);
+        const DayForecast &day = f.daily.at(dayIndex);
+        h.isDay = h.timeLabel >= day.sunrise && h.timeLabel < day.sunset;
+        const double hour = local.time().hour();
+        const double warmth = (1.0 - std::cos((hour - 5.0) / 10.0 * kPi)) / 2.0; // 0 at 05:00, 1 at 15:00
+        const double t = hour >= 5.0 && hour <= 15.0 ? warmth
+                       : (1.0 + std::cos(std::fmod(hour - 15.0 + 24.0, 24.0) / 14.0 * kPi)) / 2.0;
+        h.tempC = std::round(day.minC + (day.maxC - day.minC) * t);
+        h.precipProb = hours.at(i).precipProb;
+        h.weatherCode = hours.at(i).weatherCode;
+        f.hourly.append(std::move(h));
+    }
+    if (!f.hourly.isEmpty()) {
+        const HourForecast &first = f.hourly.first();
+        f.tempC = first.tempC;
+        f.feelsLikeC = first.tempC + feelsLikeDelta;
+        f.weatherCode = first.weatherCode;
+        f.isDay = first.isDay;
+    }
+}
+
+} // namespace
 
 DemoBundle makeDemoData(qint64 nowEpochSec)
 {
@@ -465,18 +564,6 @@ DemoBundle makeDemoData(qint64 nowEpochSec)
     spF.windDirectionDeg = 135;
     spF.weatherCode = 2;
     spF.isDay = true;
-    spF.hourly = {
-        {QStringLiteral("Now"),   26,  0, 2, true},
-        {QStringLiteral("15:00"), 28, 10, 2, true},
-        {QStringLiteral("16:00"), 29,  0, 0, true},
-        {QStringLiteral("17:00"), 27, 20, 2, true},
-        {QStringLiteral("18:00"), 24, 60, 61, true},
-        {QStringLiteral("19:00"), 22, 45, 61, false},
-        {QStringLiteral("20:00"), 21,  0, 0, false},
-        {QStringLiteral("21:00"), 20,  0, 0, false},
-        {QStringLiteral("22:00"), 20,  0, 2, false},
-        {QStringLiteral("23:00"), 19,  0, 2, false},
-    };
     spF.daily = {
         {QStringLiteral("Today"), QStringLiteral("2026-12-26"), 19, 29, 20,  2, QStringLiteral("05:24"), QStringLiteral("18:55"), 6.4},
         {QStringLiteral("Sun"),   QStringLiteral("2026-12-27"), 18, 25, 70, 61, QStringLiteral("05:25"), QStringLiteral("18:56"), 5.1},
@@ -503,16 +590,6 @@ DemoBundle makeDemoData(qint64 nowEpochSec)
     lisF.windDirectionDeg = 315;
     lisF.weatherCode = 0;
     lisF.isDay = true;
-    lisF.hourly = {
-        {QStringLiteral("Now"),   17, 0, 0, true},
-        {QStringLiteral("18:00"), 16, 0, 0, false},
-        {QStringLiteral("19:00"), 15, 0, 0, false},
-        {QStringLiteral("20:00"), 14, 0, 2, false},
-        {QStringLiteral("21:00"), 14, 0, 2, false},
-        {QStringLiteral("22:00"), 13, 0, 0, false},
-        {QStringLiteral("23:00"), 13, 0, 0, false},
-        {QStringLiteral("00:00"), 12, 0, 0, false},
-    };
     lisF.daily = {
         {QStringLiteral("Today"), QStringLiteral("2026-12-26"), 12, 19,  0,  0, QStringLiteral("07:53"), QStringLiteral("17:21"), 2.4},
         {QStringLiteral("Sun"),   QStringLiteral("2026-12-27"), 11, 18, 10,  2, QStringLiteral("07:53"), QStringLiteral("17:22"), 2.2},
@@ -539,16 +616,6 @@ DemoBundle makeDemoData(qint64 nowEpochSec)
     tokF.windDirectionDeg = 45;
     tokF.weatherCode = 61;
     tokF.isDay = false;
-    tokF.hourly = {
-        {QStringLiteral("Now"),   11, 65, 61, false},
-        {QStringLiteral("03:00"), 10, 50, 61, false},
-        {QStringLiteral("04:00"), 10, 30,  3, false},
-        {QStringLiteral("05:00"),  9, 15,  3, false},
-        {QStringLiteral("06:00"),  9, 10,  2, false},
-        {QStringLiteral("07:00"), 10,  0,  2, true},
-        {QStringLiteral("08:00"), 11,  0,  0, true},
-        {QStringLiteral("09:00"), 12,  0,  0, true},
-    };
     tokF.daily = {
         {QStringLiteral("Today"), QStringLiteral("2026-12-27"),  8, 13, 65, 61, QStringLiteral("06:49"), QStringLiteral("16:35"), 2.1},
         {QStringLiteral("Mon"),   QStringLiteral("2026-12-28"),  5, 12,  0,  0, QStringLiteral("06:49"), QStringLiteral("16:36"), 2.8},
@@ -575,16 +642,6 @@ DemoBundle makeDemoData(qint64 nowEpochSec)
     nycF.windDirectionDeg = 270;
     nycF.weatherCode = 3;
     nycF.isDay = true;
-    nycF.hourly = {
-        {QStringLiteral("Now"),   4, 10,  3, true},
-        {QStringLiteral("13:00"), 5, 10,  3, true},
-        {QStringLiteral("14:00"), 6, 15,  3, true},
-        {QStringLiteral("15:00"), 5, 25,  3, true},
-        {QStringLiteral("16:00"), 4, 40, 71, true},
-        {QStringLiteral("17:00"), 3, 50, 71, false},
-        {QStringLiteral("18:00"), 2, 35, 71, false},
-        {QStringLiteral("19:00"), 1, 15,  3, false},
-    };
     nycF.daily = {
         {QStringLiteral("Today"), QStringLiteral("2026-12-26"), -1, 6, 40,  3, QStringLiteral("07:19"), QStringLiteral("16:35"), 1.6},
         {QStringLiteral("Sun"),   QStringLiteral("2026-12-27"), -3, 3, 60, 71, QStringLiteral("07:19"), QStringLiteral("16:36"), 1.3},
@@ -595,19 +652,16 @@ DemoBundle makeDemoData(qint64 nowEpochSec)
         {QStringLiteral("Fri"),   QStringLiteral("2027-01-01"), -2, 5,  0,  0, QStringLiteral("07:20"), QStringLiteral("16:40"), 1.9},
     };
 
-    const auto localizeForecast = [](CityForecast &f) {
-        if (!f.hourly.isEmpty())
-            f.hourly[0].timeLabel = QCoreApplication::translate("WeatherData", "Now");
-        for (int i = 0; i < f.daily.size(); ++i) {
-            const QDate date = QDate::fromString(f.daily[i].dateIso, Qt::ISODate);
-            if (date.isValid())
-                f.daily[i].dayLabel = shortDayName(date, i);
-        }
-    };
-    localizeForecast(spF);
-    localizeForecast(lisF);
-    localizeForecast(tokF);
-    localizeForecast(nycF);
+    // Hours, days and day or night from each city's clock at nowEpochSec, so
+    // the demo agrees with the local times the sidebar shows.
+    fillDemo(spF, nowEpochSec, {{0, 2}, {10, 2}, {0, 0}, {20, 2}, {60, 61}, {45, 61},
+                                {0, 0}, {0, 0}, {0, 2}, {0, 2}, {10, 3}, {20, 3}});
+    fillDemo(lisF, nowEpochSec, {{0, 0}, {0, 0}, {0, 0}, {0, 2}, {0, 2}, {0, 0},
+                                 {0, 0}, {0, 0}, {10, 2}, {10, 2}, {0, 0}, {0, 0}});
+    fillDemo(tokF, nowEpochSec, {{65, 61}, {50, 61}, {30, 3}, {15, 3}, {10, 2}, {0, 2},
+                                 {0, 0}, {0, 0}, {0, 0}, {10, 2}, {0, 2}, {0, 0}});
+    fillDemo(nycF, nowEpochSec, {{10, 3}, {10, 3}, {15, 3}, {25, 3}, {40, 71}, {50, 71},
+                                 {35, 71}, {15, 3}, {10, 3}, {0, 2}, {0, 2}, {0, 0}});
 
     b.cities = {sp, lis, tok, nyc};
     b.forecasts = {spF, lisF, tokF, nycF};
