@@ -1,0 +1,55 @@
+# Builds freesbee-weather on FreeBSD, runs the unit tests, checks QML with
+# qmllint and runs the offscreen smoke test (tools/ci/smoke.sh).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  freebsd:
+    name: FreeBSD ${{ matrix.release }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ["15.1"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build, test and smoke check
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: ${{ matrix.release }}
+          usesh: true
+          prepare: |
+            pkg install -y cmake ninja git qt6-base qt6-declarative qt6-tools
+          run: |
+            set -e
+            freebsd-version
+            pkg query '%n %v' qt6-base qt6-declarative
+            git config --global --add safe.directory "$PWD"
+            cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build build
+            ctest --test-dir build --output-on-failure
+            cmake --build build --target freesbee-weather_qmllint
+            sh tools/ci/smoke.sh build shots
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-freebsd-${{ matrix.release }}
+          path: shots/
+          if-no-files-found: ignore
