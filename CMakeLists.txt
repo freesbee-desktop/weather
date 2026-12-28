@@ -36,7 +36,7 @@ endif()
 if(NOT TARGET FreesbeeUI::FreesbeeUI)
     set(FREESBEE_GIT_REPOSITORY "https://github.com/freesbee-desktop/freesbee.git"
         CACHE STRING "Freesbee git repository")
-    set(FREESBEE_GIT_TAG "main"
+    set(FREESBEE_GIT_TAG "v0.45.0"
         CACHE STRING "Freesbee branch or tag")
 
     include(FetchContent)
