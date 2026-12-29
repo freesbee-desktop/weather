@@ -3,7 +3,12 @@
 All notable changes to Freesbee Weather are documented here.
 
 Entry prefixes: **New** (new feature), **Feat** (improvement to an existing
-feature), **Fix** (bug fix), **Break** (breaking change), **Docs**.
+feature), **Fix** (bug fix), **Break** (breaking change), **Docs**, **Build**.
+
+## Unreleased
+
+- **Build** Built as C++20 (C++17 before), the standard Freesbee and its
+  apps follow
 
 ## 0.45.0 — First public release
 
