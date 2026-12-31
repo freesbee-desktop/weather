@@ -46,7 +46,7 @@ jobs:
             ctest --test-dir build --output-on-failure
             cmake --build build --target freesbee-weather_qmllint
             sh tools/ci/smoke.sh build shots
-            python3 tools/icon-lint.py assets/icons
+            python3 tools/icon-lint.py --strict assets/icons
 
       - name: Upload screenshots
         if: always()
